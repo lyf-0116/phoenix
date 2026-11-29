@@ -51,6 +51,10 @@ defmodule Phoenix.Endpoint.RenderErrors do
   end
 
   @doc false
+  def __catch__(%Plug.Conn{private: %{phoenix_fallback_handled: true}} = conn, _, _, _, _) do
+    conn
+  end
+
   def __catch__(%Plug.Conn{} = conn, kind, reason, stack, opts) do
     conn =
       receive do

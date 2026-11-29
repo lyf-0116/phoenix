@@ -266,6 +266,12 @@ defmodule Phoenix.Controller do
   the controller's `%Plug.Conn{}` as it was before the action was invoked
   along with the value returned from the controller action.
 
+  Actions may return `{:error, reason, conn}` to include the connection
+  as modified by the action. In this case, the fallback receives that
+  connection and `{:error, reason}`. The existing `{:error, reason}`
+  return is still supported and uses the connection from before the
+  action. Errors raised by the action are also given to the fallback.
+
   ## Examples
 
       defmodule MyController do

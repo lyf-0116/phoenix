@@ -103,6 +103,81 @@ defmodule Phoenix.Controller.PipelineTest do
     defp put_assign(conn, _), do: assign(conn, :value_before_action, :a_value)
   end
 
+  defmodule FallbackAssignsController do
+    use Phoenix.Controller, formats: []
+
+    action_fallback Phoenix.Controller.PipelineTest.FallbackAssigns
+
+    plug :put_locale
+
+    def return_error(conn, _) do
+      {:error, :not_found, assign(conn, :step, :action)}
+    end
+
+    def return_error_conn_first(conn, _) do
+      {assign(conn, :step, :action), {:error, :not_found}}
+    end
+
+    def return_legacy_error(conn, _) do
+      assign(conn, :step, :action)
+
+      {:error, :not_found}
+    end
+
+    def raise_error(conn, _) do
+      assign(conn, :step, :action)
+      raise "boom"
+    end
+
+    def throw_error(conn, _) do
+      assign(conn, :step, :action)
+      throw(:boom)
+    end
+
+    def raise_wrapper_error(conn, _) do
+      conn = assign(conn, :step, :action)
+
+      stack =
+        try do
+          raise "boom"
+        rescue
+          _ -> __STACKTRACE__
+        end
+
+      reason = RuntimeError.exception("boom")
+      raise Plug.Conn.WrapperError, conn: conn, kind: :error, reason: reason, stack: stack
+    end
+
+    defp put_locale(conn, _), do: assign(conn, :locale, :en)
+  end
+
+  defmodule FallbackAssigns do
+    import Plug.Conn
+
+    def init(opts), do: opts
+
+    def call(conn, {:error, :not_found}) do
+      fallback(conn)
+    end
+
+    def call(conn, {:error, _reason}) do
+      fallback(conn)
+    end
+
+    def call(conn, {:throw, _reason}) do
+      fallback(conn)
+    end
+
+    defp fallback(conn) do
+      conn =
+        conn
+        |> assign(:fallback_assigns, conn.assigns)
+        |> send_resp(404, "fallback")
+
+      conn
+    end
+  end
+
   def init(opts), do: opts
   def call(conn, :not_a_conn), do: Plug.Conn.send_resp(conn, 200, "fallback")
   def call(_conn, :bad_fallback), do: :bad_fallback
@@ -210,6 +285,52 @@ defmodule Phoenix.Controller.PipelineTest do
       assert_raise RuntimeError, ~r/expected action\/2 to return a Plug.Conn/, fn ->
         FallbackFunctionController.call(stack_conn(), :bad_fallback)
       end
+    end
+
+    test "fallback receives the conn returned with the error" do
+      conn = FallbackAssignsController.call(stack_conn(), :return_error)
+
+      assert conn.status == 404
+      assert conn.assigns.fallback_assigns.locale == :en
+      assert conn.assigns.fallback_assigns.step == :action
+    end
+
+    test "fallback accepts the conn as the first tuple element" do
+      conn = FallbackAssignsController.call(stack_conn(), :return_error_conn_first)
+
+      assert conn.status == 404
+      assert conn.assigns.fallback_assigns.locale == :en
+      assert conn.assigns.fallback_assigns.step == :action
+    end
+
+    test "fallback keeps supporting errors without a conn" do
+      conn = FallbackAssignsController.call(stack_conn(), :return_legacy_error)
+
+      assert conn.status == 404
+      assert conn.assigns.fallback_assigns.locale == :en
+      refute Map.has_key?(conn.assigns.fallback_assigns, :step)
+    end
+
+    test "fallback handles raised errors" do
+      conn = FallbackAssignsController.call(stack_conn(), :raise_error)
+
+      assert conn.status == 404
+      assert conn.assigns.fallback_assigns.locale == :en
+    end
+
+    test "fallback handles thrown values" do
+      conn = FallbackAssignsController.call(stack_conn(), :throw_error)
+
+      assert conn.status == 404
+      assert conn.assigns.fallback_assigns.locale == :en
+    end
+
+    test "fallback receives the conn from a raised wrapper error" do
+      conn = FallbackAssignsController.call(stack_conn(), :raise_wrapper_error)
+
+      assert conn.status == 404
+      assert conn.assigns.fallback_assigns.locale == :en
+      assert conn.assigns.fallback_assigns.step == :action
     end
 
     test "raises when calling from import instead of use", config do

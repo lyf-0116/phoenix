@@ -59,6 +59,19 @@ defmodule Phoenix.Endpoint.RenderErrorsTest do
     "500 in TEXT"
   end
 
+  defmodule FallbackController do
+    use Phoenix.Controller, formats: []
+
+    action_fallback Phoenix.Endpoint.RenderErrorsTest.Fallback
+
+    def raise_error(_conn, _params), do: raise("boom")
+  end
+
+  defmodule Fallback do
+    def init(opts), do: opts
+    def call(conn, {:error, _reason}), do: Plug.Conn.send_resp(conn, 422, "fallback")
+  end
+
   defmodule Router do
     use Plug.Router
     use Phoenix.Endpoint.RenderErrors, view: view, accepts: ~w(html json)
@@ -92,6 +105,10 @@ defmodule Phoenix.Endpoint.RenderErrorsTest do
 
       reason = ArgumentError.exception("oops")
       raise Plug.Conn.WrapperError, conn: conn, kind: :error, stack: stack, reason: reason
+    end
+
+    get "/fallback_raise" do
+      FallbackController.call(conn, :raise_error)
     end
 
     match _ do
@@ -149,6 +166,32 @@ defmodule Phoenix.Endpoint.RenderErrorsTest do
     end
 
     assert_received {:plug_conn, :sent}
+  end
+
+  test "call/2 does not render an error handled by the action fallback" do
+    conn = call(Router, :get, "/fallback_raise")
+
+    assert conn.status == 422
+    assert conn.resp_body == "fallback"
+    assert_received {:plug_conn, :sent}
+    refute_received {:plug_conn, :sent}
+  end
+
+  test "does not render errors already handled by the action fallback" do
+    conn =
+      conn(:get, "/")
+      |> Plug.Conn.put_private(:phoenix_fallback_handled, true)
+
+    assert Phoenix.Endpoint.RenderErrors.__catch__(
+             conn,
+             :error,
+             RuntimeError.exception("boom"),
+             [],
+             view: __MODULE__,
+             accepts: ~w(html)
+           ) == conn
+
+    refute_received {:plug_conn, :sent}
   end
 
   test "logs converted errors if response has not yet been sent" do
