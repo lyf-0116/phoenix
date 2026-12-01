@@ -44,6 +44,12 @@ export default class LongPoll {
     this.currentBatch = null
     this.currentBatchTimer = null
     this.batchBuffer = []
+    this.batchBufferSeq = null
+    // The server numbers the messages it receives, so it can drop the ones we send
+    // again. These are the number of the last message we received, and of the last
+    // message we sent.
+    this.ack = 0
+    this.seq = 0
     this.onopen = function (){ } // noop
     this.onerror = function (){ } // noop
     this.onmessage = function (){ } // noop
@@ -62,8 +68,8 @@ export default class LongPoll {
       .replace(new RegExp("(.*)\/" + TRANSPORTS.websocket), "$1/" + TRANSPORTS.longpoll))
   }
 
-  endpointURL(){
-    return this.pollEndpoint
+  endpointURL(params = {}){
+    return Ajax.appendParams(this.pollEndpoint, params)
   }
 
   closeAndRetry(error, code, reason, wasClean){
@@ -90,7 +96,7 @@ export default class LongPoll {
     if(this.authToken){
       headers["X-Phoenix-AuthToken"] = this.authToken
     }
-    this.ajax("GET", headers, null, () => this.ontimeout(), resp => {
+    this.ajax("GET", headers, null, {}, () => this.ontimeout(), resp => {
       if(resp){
         var {status, token, messages} = resp
         if(status === 410 && this.token !== null){
@@ -163,36 +169,138 @@ export default class LongPoll {
 
   send(body){
     if(typeof(body) !== "string"){ body = arrayBufferToBase64(body) }
+    // We number every message. When a request fails, we send the messages the
+    // server did not confirm again with the same numbers, and it drops the ones
+    // it already received.
+    this.seq++
     if(this.currentBatch){
       this.currentBatch.push(body)
     } else if(this.awaitingBatchAck){
+      if(this.batchBuffer.length === 0){ this.batchBufferSeq = this.seq }
       this.batchBuffer.push(body)
     } else {
       this.currentBatch = [body]
+      const seq = this.seq
       this.currentBatchTimer = setTimeout(() => {
-        this.batchSend(this.currentBatch)
+        this.batchSend(this.currentBatch, seq)
         this.currentBatch = null
       }, 0)
     }
   }
 
-  batchSend(messages, offset = 0){
+  batchSend(messages, seq = null, offset = 0){
+    this.dispatchBatch(messages, seq, offset, () => this.finishBatch())
+  }
+
+  dispatchBatch(messages, seq, offset, done){
     this.awaitingBatchAck = true
     const next = offset + MAX_LONGPOLL_BATCH_SIZE
     const batch = messages.slice(offset, next)
-    this.ajax("POST", {"Content-Type": "application/x-ndjson"}, batch.join("\n"), () => this.ontimeout(), resp => {
+    const batchSeq = seq === null ? null : seq + offset
+    const params = batchSeq === null ? {} : {seq: batchSeq}
+    this.ajax("POST", {"Content-Type": "application/x-ndjson"}, batch.join("\n"), params, () => this.ontimeout(), resp => {
       if(!resp || resp.status !== 200){
         // this calls stop which already clears awaitingBatchAck
         this.closeAndRetry(resp && resp.status, 1011, "internal server error", false)
-      } else if(next < messages.length){
-        this.batchSend(messages, next)
-      } else if(this.batchBuffer.length > 0){
-        this.batchSend(this.batchBuffer)
-        this.batchBuffer = []
       } else {
-        this.awaitingBatchAck = false
+        const statuses = this.batchStatuses(resp, batch.length, batchSeq)
+        const retry = []
+        statuses.forEach((status, i) => {
+          if(status === "unknown" || status === "not_attempted"){ retry.push(i) }
+        })
+
+        if(retry.length > 0){
+          const retryMessages = retry.map(i => batch[i])
+          const retrySeq = batchSeq === null ? null : batchSeq + retry[0]
+
+          // Retry only the messages the server did not confirm. The sequence lets
+          // it drop any message that it executed before the request failed.
+          setTimeout(() => {
+            if(!this.isActive()){ return }
+            this.dispatchBatch(retryMessages, retrySeq, 0, () => {
+              if(next < messages.length){
+                this.dispatchBatch(messages, seq, next, done)
+              } else {
+                done()
+              }
+            })
+          }, 0)
+        } else if(next < messages.length){
+          this.dispatchBatch(messages, seq, next, done)
+        } else {
+          done()
+        }
       }
     })
+  }
+
+  batchStatuses(resp, count, batchSeq){
+    // A reply for an older request must never confirm the messages of this one.
+    if(batchSeq !== null &&
+       ((resp.seq !== undefined && resp.seq !== batchSeq) ||
+        (resp.ack !== undefined && resp.ack < batchSeq))){
+      return Array(count).fill("unknown")
+    }
+
+    const raw = resp.statuses || resp.outcomes
+
+    if(Array.isArray(raw) && raw.length === count){
+      return raw.map(status => {
+        const value = status && typeof(status) === "object" ? status.status || status.outcome : status
+        return this.normalizeBatchStatus(value)
+      })
+    }
+
+    if(raw && typeof(raw) === "object"){
+      return Array.from({length: count}, (_, i) => {
+        const value = raw[batchSeq + i]
+        return this.normalizeBatchStatus(value && value.status || value)
+      })
+    }
+
+    if(Array.isArray(resp.results)){
+      const bySeq = {}
+      resp.results.forEach(result => {
+        bySeq[result.seq] = this.normalizeBatchStatus(result.status || result.outcome)
+      })
+      return Array.from({length: count}, (_, i) => bySeq[batchSeq + i] || "executed")
+    }
+
+    // An acknowledgement that predates this batch cannot confirm its messages.
+    // This is what a late reply for an older request looks like.
+    if(resp.ack !== undefined && batchSeq !== null){
+      if(resp.ack < batchSeq){ return Array(count).fill("unknown") }
+      this.ack = Math.max(this.ack, resp.ack)
+      return Array.from({length: count}, (_, i) => batchSeq + i <= resp.ack ? "executed" : "unknown")
+    }
+
+    return Array(count).fill("executed")
+  }
+
+  normalizeBatchStatus(status){
+    switch(status){
+      case "ok":
+      case "executed":
+        return "executed"
+      case "unknown":
+        return "unknown"
+      case "not_attempted":
+        return "not_attempted"
+      default:
+        return "executed"
+    }
+  }
+
+  finishBatch(){
+    if(this.batchBuffer.length > 0){
+      const buffered = this.batchBuffer
+      const seq = this.batchBufferSeq
+      this.batchBuffer = []
+      this.batchBufferSeq = null
+      this.batchSend(buffered, seq)
+    } else {
+      this.awaitingBatchAck = false
+    }
   }
 
   close(code, reason, wasClean){
@@ -213,6 +321,7 @@ export default class LongPoll {
     for(let timer of this.messageTimers){ clearTimeout(timer) }
     this.messageTimers.clear()
     this.batchBuffer = []
+    this.batchBufferSeq = null
     this.awaitingBatchAck = false
     clearTimeout(this.currentBatchTimer)
     this.currentBatchTimer = null
@@ -232,7 +341,7 @@ export default class LongPoll {
     }
   }
 
-  ajax(method, headers, body, onCallerTimeout, callback){
+  ajax(method, headers, body, params, onCallerTimeout, callback){
     // the request is ours until it completes or we stop, and the callbacks of a request
     // that is not ours anymore are ignored. It is ours before it starts, as a request can
     // complete while it starts.
@@ -244,7 +353,7 @@ export default class LongPoll {
     if(this.token !== null){
       headers = Object.assign({}, headers, {"X-Phoenix-Longpoll-Token": this.token})
     }
-    request.req = Ajax.request(method, this.endpointURL(), headers, body, this.timeout, ontimeout, resp => {
+    request.req = Ajax.request(method, this.endpointURL(params), headers, body, this.timeout, ontimeout, resp => {
       if(this.reqs.delete(request)){ callback(resp) }
     })
   }

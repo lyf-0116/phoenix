@@ -25,6 +25,7 @@ defmodule Phoenix.Transports.LongPoll.Server do
 
         state = %{
           buffer: [],
+          in_seq: 0,
           handler: {handler, handler_state},
           window_ms: trunc(window_ms * 1.5),
           pubsub_server: endpoint.config(:pubsub_server),
@@ -45,31 +46,32 @@ defmodule Phoenix.Transports.LongPoll.Server do
     end
   end
 
+  # The client numbers its messages and sends them again when a request fails.
+  # The sequence tells us which messages we already handled, and a gap means that
+  # we lost messages before this one, so we cannot handle it out of order.
+  def handle_info({:dispatch, client_ref, _body, ref, seq}, %{in_seq: in_seq} = state)
+      when is_integer(seq) and seq <= in_seq do
+    broadcast_from!(state, client_ref, {:ok, ref, seq})
+    {:noreply, %{state | last_client_poll: now_ms()}}
+  end
+
+  def handle_info({:dispatch, client_ref, body, ref, seq}, %{in_seq: in_seq} = state)
+      when is_integer(seq) and seq == in_seq + 1 do
+    handle_dispatch(client_ref, body, ref, seq, %{state | in_seq: seq})
+  end
+
+  def handle_info({:dispatch, client_ref, _body, ref, seq}, state) when is_integer(seq) do
+    broadcast_from!(state, client_ref, {:gap, ref, seq})
+    {:stop, {:shutdown, :out_of_order}, state}
+  end
+
   def handle_info({:dispatch, client_ref, {body, opcode}, ref}, state) do
-    %{handler: {handler, handler_state}} = state
-
-    case handler.handle_in({body, opcode: opcode}, handler_state) do
-      {:reply, status, {reply_opcode, reply}, handler_state} ->
-        state = %{state | handler: {handler, handler_state}}
-        status = if status == :ok, do: :ok, else: :error
-        broadcast_from!(state, client_ref, {status, ref})
-        publish_reply(state, reply_opcode, reply)
-
-      {:ok, handler_state} ->
-        state = %{state | handler: {handler, handler_state}}
-        broadcast_from!(state, client_ref, {:ok, ref})
-        {:noreply, state}
-
-      {:stop, reason, handler_state} ->
-        state = %{state | handler: {handler, handler_state}}
-        broadcast_from!(state, client_ref, {:error, ref})
-        {:stop, reason, state}
-    end
+    handle_dispatch(client_ref, {body, opcode}, ref, nil, state)
   end
 
   def handle_info({:subscribe, client_ref, ref}, state) do
     broadcast_from!(state, client_ref, {:subscribe, ref})
-    {:noreply, state}
+    {:noreply, %{state | last_client_poll: now_ms()}}
   end
 
   def handle_info({:flush, client_ref, ref}, state) do
@@ -119,6 +121,31 @@ defmodule Phoenix.Transports.LongPoll.Server do
         {:stop, reason, state}
     end
   end
+
+  defp handle_dispatch(client_ref, {body, opcode}, ref, seq, state) do
+    %{handler: {handler, handler_state}} = state
+
+    case handler.handle_in({body, opcode: opcode}, handler_state) do
+      {:reply, status, {reply_opcode, reply}, handler_state} ->
+        state = %{state | handler: {handler, handler_state}, last_client_poll: now_ms()}
+        status = if status == :ok, do: :ok, else: :error
+        broadcast_from!(state, client_ref, dispatch_reply(status, ref, seq))
+        publish_reply(state, reply_opcode, reply)
+
+      {:ok, handler_state} ->
+        state = %{state | handler: {handler, handler_state}, last_client_poll: now_ms()}
+        broadcast_from!(state, client_ref, dispatch_reply(:ok, ref, seq))
+        {:noreply, state}
+
+      {:stop, reason, handler_state} ->
+        state = %{state | handler: {handler, handler_state}}
+        broadcast_from!(state, client_ref, dispatch_reply(:error, ref, seq))
+        {:stop, reason, state}
+    end
+  end
+
+  defp dispatch_reply(status, ref, nil), do: {status, ref}
+  defp dispatch_reply(status, ref, seq), do: {status, ref, seq}
 
   def terminate(reason, state) do
     %{handler: {handler, handler_state}} = state

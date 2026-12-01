@@ -63,6 +63,23 @@ defmodule Phoenix.Integration.LongPollSocketTest do
     end
   end
 
+  defmodule BatchSocket do
+    @behaviour Phoenix.Socket.Transport
+
+    def child_spec(_opts), do: :ignore
+    def connect(_), do: {:ok, %{}}
+    def init(state), do: {:ok, state}
+
+    def handle_in({body, _opts}, state) do
+      if String.contains?(body, "slow"), do: Process.sleep(350)
+      send(:lp_batch_test, {:handled, body})
+      {:ok, state}
+    end
+
+    def handle_info(_message, state), do: {:ok, state}
+    def terminate(_reason, _state), do: :ok
+  end
+
   defmodule Endpoint do
     use Phoenix.Endpoint, otp_app: :phoenix
 
@@ -73,6 +90,9 @@ defmodule Phoenix.Integration.LongPollSocketTest do
     socket "/custom/:socket_var", UserSocket,
       longpoll: [path: ":path_var/path", check_origin: ["//example.com"], pubsub_timeout_ms: 200],
       custom: :value
+
+    socket "/batch", BatchSocket,
+      longpoll: [window_ms: 200, pubsub_timeout_ms: 500, check_origin: ["//example.com"]]
   end
 
   setup %{adapter: adapter} do
@@ -191,6 +211,35 @@ defmodule Phoenix.Integration.LongPollSocketTest do
       test "responses are never cached" do
         resp = poll(:get, "ws/longpoll", %{}, nil)
         assert {_, ~c"no-store"} = List.keyfind(resp.headers, ~c"cache-control", 0)
+      end
+
+      test "a batch keeps earlier messages when the next one times out" do
+        Process.register(self(), :lp_batch_test)
+
+        try do
+          resp = poll(:get, "batch/longpoll", %{}, nil)
+          assert resp.body["status"] == 410
+          session = Map.take(resp.body, ["token"]) |> Map.put("seq", "1")
+          body = ~s(["first"]\n["slow"]\n["third"])
+          headers = %{"content-type" => "application/x-ndjson"}
+
+          resp = poll(:post, "batch/longpoll", session, body, headers)
+          assert resp.body["status"] == 200
+          assert resp.body["statuses"] == ["ok", "unknown", "not_attempted"]
+          assert resp.body["ack"] == 1
+          assert_receive {:handled, ~s(["first"])}
+
+          # The client sends the whole batch again with the same sequence. The
+          # server drops the first message, so it is handled exactly once.
+          resp = poll(:post, "batch/longpoll", session, body, headers)
+          assert resp.body["status"] == 200
+          assert resp.body["statuses"] == ["ok", "ok", "ok"]
+          assert_receive {:handled, ~s(["slow"])}
+          assert_receive {:handled, ~s(["third"])}
+          refute_receive {:handled, ~s(["first"])}
+        after
+          Process.unregister(:lp_batch_test)
+        end
       end
 
       test "returns pong from async request" do

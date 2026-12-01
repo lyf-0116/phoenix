@@ -599,6 +599,76 @@ describe("LongPoll", () => {
       }
     })
 
+    it("numbers a batch and retries only the messages the server did not confirm", () => {
+      jest.useFakeTimers()
+      try {
+        const longpoll = new LongPoll("http://localhost/socket/longpoll", undefined)
+        longpoll.timeout = 1000
+        longpoll.poll = jest.fn()
+        longpoll.readyState = SOCKET_STATES.open
+
+        const calls = []
+        Ajax.request.mockImplementation((method, url, headers, body, timeout, ontimeout, callback) => {
+          calls.push({method, url, body, callback})
+          return {abort: jest.fn()}
+        })
+
+        longpoll.send("a")
+        longpoll.send("b")
+        longpoll.send("c")
+        jest.runOnlyPendingTimers()
+
+        expect(calls).toHaveLength(1)
+        expect(new URL(calls[0].url).searchParams.get("seq")).toBe("1")
+        expect(calls[0].body).toBe("a\nb\nc")
+
+        calls[0].callback({status: 200, seq: 1, ack: 1, statuses: ["ok", "unknown", "not_attempted"]})
+        jest.runOnlyPendingTimers()
+
+        expect(calls).toHaveLength(2)
+        expect(new URL(calls[1].url).searchParams.get("seq")).toBe("2")
+        expect(calls[1].body).toBe("b\nc")
+
+        calls[1].callback({status: 200, seq: 2, ack: 3, statuses: ["ok", "ok"]})
+        expect(longpoll.awaitingBatchAck).toBe(false)
+      } finally {
+        jest.useRealTimers()
+      }
+    })
+
+    it("does not accept a stale acknowledgement for a newer batch", () => {
+      jest.useFakeTimers()
+      try {
+        const longpoll = new LongPoll("http://localhost/socket/longpoll", undefined)
+        longpoll.timeout = 1000
+        longpoll.poll = jest.fn()
+        longpoll.readyState = SOCKET_STATES.open
+
+        const calls = []
+        Ajax.request.mockImplementation((method, url, headers, body, timeout, ontimeout, callback) => {
+          calls.push({method, url, body, callback})
+          return {abort: jest.fn()}
+        })
+
+        longpoll.send("a")
+        jest.runOnlyPendingTimers()
+
+        // This is the reply of an older request, so it cannot confirm message 1.
+        calls[0].callback({status: 200, seq: 0, ack: 0, statuses: ["ok"]})
+        jest.runOnlyPendingTimers()
+
+        expect(calls).toHaveLength(2)
+        expect(new URL(calls[1].url).searchParams.get("seq")).toBe("1")
+        expect(calls[1].body).toBe("a")
+        expect(longpoll.awaitingBatchAck).toBe(true)
+
+        calls[1].callback({status: 200, seq: 1, ack: 1, statuses: ["ok"]})
+        expect(longpoll.awaitingBatchAck).toBe(false)
+      } finally {
+        jest.useRealTimers()
+      }
+    })
+
     it("closes and retries when a batch POST times out", () => {
       jest.useFakeTimers()
       try {

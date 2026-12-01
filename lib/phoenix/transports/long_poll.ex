@@ -81,28 +81,50 @@ defmodule Phoenix.Transports.LongPoll do
   defp publish(conn, server_ref, endpoint, opts) do
     case read_body(conn, []) do
       {:ok, body, conn} ->
+        seq = int_param(conn, "seq") || int_param(conn, "phx:seq")
+
         # We need to match on both v1 and v2 protocol, as well as wrap for backwards compat
-        status =
+        messages =
           case get_req_header(conn, "content-type") do
             ["application/x-ndjson"] ->
               body
               |> String.splitter(["\n", "\r\n"])
               |> Stream.take(@max_poll_batch_size)
-              |> Enum.find_value(fn part ->
-                msg =
-                  case part do
-                    "[" <> _ = txt -> {txt, :text}
-                    base64 -> {safe_decode64!(base64), :binary}
-                  end
-
-                transport_dispatch(endpoint, server_ref, msg, opts)
+              |> Enum.map(fn part ->
+                case part do
+                  "[" <> _ = txt -> {txt, :text}
+                  base64 -> {safe_decode64!(base64), :binary}
+                end
               end)
 
             _ ->
-              transport_dispatch(endpoint, server_ref, {body, :text}, opts)
+              [{body, :text}]
           end
 
-        conn |> put_status(status || :ok) |> status_json()
+        if seq do
+          {outcomes, ack} =
+            dispatch_batch(messages, seq, endpoint, server_ref, opts)
+
+          extra = %{
+            "seq" => seq,
+            "ack" => ack,
+            "statuses" => Enum.map(outcomes, &outcome_status/1),
+            "outcomes" => Enum.map(outcomes, &Atom.to_string/1),
+            "results" => results(outcomes, seq),
+            "retry" => retry_seqs(outcomes, seq)
+          }
+
+          conn
+          |> put_status(:ok)
+          |> status_json(extra)
+        else
+          status =
+            Enum.find_value(messages, fn msg ->
+              transport_dispatch(endpoint, server_ref, msg, opts)
+            end)
+
+          conn |> put_status(status || :ok) |> status_json()
+        end
 
       _ ->
         raise Plug.BadRequestError
@@ -117,6 +139,32 @@ defmodule Phoenix.Transports.LongPoll do
     end
   end
 
+  defp dispatch_batch(messages, seq, endpoint, server_ref, opts) do
+    deadline = now_ms() + opts[:window_ms]
+
+    messages
+    |> Enum.with_index(seq)
+    |> Enum.reduce_while({[], seq - 1}, fn {msg, msg_seq}, {outcomes, ack} ->
+      remaining = deadline - now_ms()
+
+      if remaining <= 0 do
+        not_attempted =
+          List.duplicate(:not_attempted, length(messages) - length(outcomes))
+
+        {:halt, {outcomes ++ not_attempted, ack}}
+      else
+        case transport_dispatch(endpoint, server_ref, msg, msg_seq, remaining) do
+          {:executed, acked_seq} ->
+            {:cont, {outcomes ++ [:executed], max(ack, acked_seq)}}
+
+          :unknown ->
+            rest = length(messages) - length(outcomes) - 1
+            {:halt, {outcomes ++ [:unknown | List.duplicate(:not_attempted, rest)], ack}}
+        end
+      end
+    end)
+  end
+
   defp transport_dispatch(endpoint, server_ref, body, opts) do
     ref = make_ref()
     broadcast_from!(endpoint, server_ref, {:dispatch, client_ref(server_ref), body, ref})
@@ -127,6 +175,46 @@ defmodule Phoenix.Transports.LongPoll do
     after
       opts[:window_ms] -> :request_timeout
     end
+  end
+
+  defp transport_dispatch(endpoint, server_ref, body, seq, timeout) do
+    ref = make_ref()
+    broadcast_from!(endpoint, server_ref, {:dispatch, client_ref(server_ref), body, ref, seq})
+
+    receive do
+      # The sequence makes sure that a late reply for an older dispatch is never
+      # mistaken for the reply of the message we are waiting for.
+      {:ok, ^ref, ^seq} -> {:executed, seq}
+      {:error, ^ref, ^seq} -> {:executed, seq}
+      {:gap, ^ref, ^seq} -> :unknown
+    after
+      timeout -> :unknown
+    end
+  end
+
+  defp outcome_status(:executed), do: "ok"
+  defp outcome_status(:unknown), do: "unknown"
+  defp outcome_status(:not_attempted), do: "not_attempted"
+
+  defp results(outcomes, seq) do
+    outcomes
+    |> Enum.with_index(seq)
+    |> Enum.map(fn {outcome, msg_seq} ->
+      %{
+        "seq" => msg_seq,
+        "status" => outcome_status(outcome),
+        "outcome" => Atom.to_string(outcome)
+      }
+    end)
+  end
+
+  defp retry_seqs(outcomes, seq) do
+    outcomes
+    |> Enum.with_index(seq)
+    |> Enum.flat_map(fn
+      {:executed, _msg_seq} -> []
+      {_outcome, msg_seq} -> [msg_seq]
+    end)
   end
 
   ## Session handling
@@ -290,9 +378,24 @@ defmodule Phoenix.Transports.LongPoll do
     send_json(conn, %{"status" => conn.status || 200})
   end
 
+  defp status_json(conn, extra) do
+    send_json(conn, Map.put(extra, "status", conn.status || 200))
+  end
+
   defp status_token_messages_json(conn, token, messages) do
     send_json(conn, %{"status" => conn.status || 200, "token" => token, "messages" => messages})
   end
+
+  defp int_param(conn, key) do
+    with value when is_binary(value) <- conn.params[key],
+         {int, ""} <- Integer.parse(value) do
+      int
+    else
+      _ -> nil
+    end
+  end
+
+  defp now_ms, do: System.monotonic_time(:millisecond)
 
   defp send_json(conn, data) do
     conn
